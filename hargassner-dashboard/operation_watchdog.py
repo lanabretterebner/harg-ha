@@ -41,6 +41,8 @@ NOTIFY_CHECK = 'Benachrichtigungsdienst'
 # The VM rule notify.offline reports the same silence under its own check
 # (`Benachrichtigung`, proxy/monitor_policy.py); one row is enough.
 NOTIFY_VM_ROW = 'notify.offline:offline'
+# The app's own row has the same id, and one silence keeps one `since` in the checked
+# copy, whoever reports it: a card marks a notice read by these two.
 NOTIFY_TEXT = ('Der Benachrichtigungsdienst meldet sich nicht. E-Mails und Anrufe '
                'bei Störungen sind nicht sichergestellt. Container harg-notify und Netzwerk prüfen.')
 
@@ -97,7 +99,10 @@ class Verdict:
         self.started = monotonic()
         # Start of the current grace: app start, or a reconnect that interrupted a
         # VM that was fresh until then (HA Core restart, integration reload).
-        self.epoch = self.started
+        self.epoch = self.notify_epoch = self.started
+        # That grace counts from the first verdict Home Assistant accepts: it or its
+        # broker may be away longer than the lease, and no report can arrive before.
+        self.renew = self.notify_renew = True
         self.recent_reports, self.recent_notify = [], []
         self.maintenance_at = None  # monotonic time of the last report in maintenance
         self.maintenance_grace = MAINTENANCE_GRACE  # its grace, bounded by the cap
@@ -105,7 +110,7 @@ class Verdict:
         self.config = None
         self.report = self.received = None
         self.notify_watch = notify_watch is True
-        self.notify_received = self.notify_published = self.notify_stale_since = None
+        self.notify_received = self.notify_published = self.notify_since = None
 
     def discovery(self, topic, payload):
         if not isinstance(topic, str):
@@ -152,8 +157,22 @@ class Verdict:
         real VM outage (which forces reconnects) does not flap."""
         now = self.monotonic()
         if self.fresh(now):
-            self.epoch = now
+            self.epoch, self.renew = now, True
+        if self.notify_state() == 'ok':
+            self.notify_renew = True
         self.report = self.received = None
+
+    def renew_grace(self):
+        """Before a verdict: a grace that is still due starts now."""
+        now = self.monotonic()
+        if self.renew:
+            self.epoch = now
+        if self.notify_renew:
+            self.notify_epoch = now
+
+    def delivered(self):
+        """A verdict was accepted: the grace runs; only a new fresh report earns another."""
+        self.renew = self.notify_renew = False
 
     def skewed(self, published):
         """True unless `published_at` lies within SKEW of this host's clock."""
@@ -211,9 +230,9 @@ class Verdict:
 
     def notify_state(self):
         now = self.monotonic()
-        if self.notify_received is not None:
-            return 'ok' if 0 <= now - self.notify_received < LEASE else 'stale'
-        return 'unknown' if now - self.started < LEASE else 'stale'
+        if self.notify_received is not None and 0 <= now - self.notify_received < LEASE:
+            return 'ok'
+        return 'unknown' if now - self.notify_epoch < LEASE else 'stale'
 
     def with_notify(self, result):
         """Add the container check; it raises Normal to Hinweis, never lowers."""
@@ -223,19 +242,22 @@ class Verdict:
         age = None if self.notify_received is None else round(self.monotonic() - self.notify_received)
         result.setdefault('ha_watchdog', {})['notify'] = {'state': state, 'age_seconds': age}
         level = {'ok': 'Normal', 'unknown': 'Unbekannt', 'stale': 'Hinweis'}[state]
+        problems = result.get('problems') if isinstance(result.get('problems'), list) else []
+        vm_row = next((row for row in problems if isinstance(row, dict) and row.get('id') == NOTIFY_VM_ROW), None)
+        if vm_row is not None:
+            # The VM reports it under its own check; a second one shows it twice.
+            self.notify_since = vm_row['since'] = self.notify_since or vm_row.get('since')
+            return result
         if isinstance(result.get('checks'), dict):
             result['checks'][NOTIFY_CHECK] = level
         if state != 'stale':
-            self.notify_stale_since = None
+            self.notify_since = None
             return result
-        if self.notify_stale_since is None:
-            self.notify_stale_since = self.clock()
-        problems = result.get('problems') if isinstance(result.get('problems'), list) else []
-        if not any(isinstance(row, dict) and (row.get('check') == NOTIFY_CHECK or row.get('id') == NOTIFY_VM_ROW)
-                   for row in problems):
-            # The VM rule notify.offline may already report it; one row is enough.
-            problems.append({'check': NOTIFY_CHECK, 'level': 'Hinweis', 'text': NOTIFY_TEXT,
-                             'since': iso(self.notify_stale_since)})
+        if self.notify_since is None:
+            self.notify_since = iso(self.clock() - (age or 0))  # the last status, as the VM counts it
+        if not any(isinstance(row, dict) and row.get('check') == NOTIFY_CHECK for row in problems):
+            problems.append({'id': NOTIFY_VM_ROW, 'check': NOTIFY_CHECK, 'level': 'Hinweis', 'text': NOTIFY_TEXT,
+                             'since': self.notify_since})
         result['problems'] = problems
         if result.get('state') == 'Normal':
             result['state'] = 'Hinweis'
@@ -329,7 +351,9 @@ class OperationWatchdog:
                         for topic, payload, retained in sub.poll(0.5):
                             if index == 0:
                                 if self.verdict.discovery(topic, payload):
+                                    self.verdict.renew_grace()
                                     api.send(self.verdict.output_topic, self.verdict.document(self.heartbeat()))
+                                    self.verdict.delivered()
                                     api.send(self.verdict.config_topic, self.verdict.config, True)
                                     dirty = True
                             elif index == 1:
@@ -337,10 +361,12 @@ class OperationWatchdog:
                             else:
                                 self.verdict.notify_ingest(topic, payload, retained)
                     now = self.verdict.monotonic()
+                    self.verdict.renew_grace()
                     document = self.verdict.document(self.heartbeat())
                     signature = (document['state'], document['summary'])
                     if self.verdict.config is not None and (dirty or now >= next_send or signature != last_verdict):
                         api.send(self.verdict.output_topic, document)
+                        self.verdict.delivered()
                         last_verdict = signature
                         next_send = now + PERIOD
                     # mqtt subscriptions may disappear on an integration reload.

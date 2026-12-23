@@ -1,7 +1,8 @@
 # Changelog
 
-## Unreleased (documentation only)
+## Unreleased (documentation and examples only)
 
+- New example card for the Betriebsüberwachung: [monitor.yaml](examples/monitor.yaml), for a Manual card with `custom:button-card` installed. It shows the state and every notice; "Gelesen" hides a notice for the signed-in user on this browser. Frontend unchanged.
 - Install instructions for HA 2026.11, where the built-in Marketplace replaces HACS: add the repository under Settings → Marketplace → Add from link (type Dashboard); the card is served as `/local/community/harg-ha/hargassner-thermostat-popup.js` (HACS served the same file there; the Marketplace keeps the old `/hacsfiles/…` path for compatibility only), and the global loader example uses that path. The Energy instructions name the new Gas tab of the energy settings. Frontend and app unchanged; checked against a real HA Core 2026.11.2 (frontend 20261028.6).
 
 ## 1.4.17

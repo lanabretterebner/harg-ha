@@ -375,12 +375,13 @@ class FaultTests(unittest.TestCase):
                 self.assertEqual(plant.codes(start) & HEATING, set(expected))
 
     def test_floor_latencies(self):
-        # Floor rooms, setback 18 or 19 °C, day 06:00-22:00.
+        # Floor rooms, setback 18 or 19 °C, day 06:00-22:00. room_cold completes at
+        # night and is raised when the next day phase begins (30 h).
         self.latencies((
-            ('floor', 19.0, 'dead', {'room_cold': 26, 'no_response': 60}),
-            ('floor', 18.0, 'pump', {'circuit_cold': 19, 'room_cold': 26, 'no_response': 60,
+            ('floor', 19.0, 'dead', {'room_cold': 30, 'no_response': 60}),
+            ('floor', 18.0, 'pump', {'circuit_cold': 19, 'room_cold': 30, 'no_response': 60,
                                      'circuit_no_response': 36}),
-            ('floor', 19.0, 'pump', {'circuit_cold': 20, 'room_cold': 26, 'no_response': 60,
+            ('floor', 19.0, 'pump', {'circuit_cold': 20, 'room_cold': 30, 'no_response': 60,
                                      'circuit_no_response': 60})))
 
 

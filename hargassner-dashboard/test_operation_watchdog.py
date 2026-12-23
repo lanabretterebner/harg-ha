@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import unittest
 import threading
@@ -189,7 +191,99 @@ class WatchdogTests(unittest.TestCase):
         self.report()
         self.assertEqual(self.v.document()['state'], 'Normal')
 
+    def test_ha_away_longer_than_the_lease_keeps_the_grace(self):
+        """Audit 2026-12-22: only the first failed reconnect renewed the grace."""
+        self.v.renew_grace(); self.v.delivered()  # the grace of the app start is over
+        self.advance(3600)
+        self.report()
+        for _ in range(40):  # HA Core is away for 200 s, a retry every 5 s
+            self.v.reconnected()
+            self.advance(5)
+        self.v.reconnected()
+        self.v.renew_grace(); self.v.delivered()
+        self.assertEqual(self.v.document()['state'], 'Unbekannt')
+        self.advance(LEASE)  # the VM died meanwhile: caught one lease later
+        self.assertEqual(self.v.document()['state'], 'Störung')
+        self.v.reconnected()
+        self.v.renew_grace(); self.v.delivered()  # and not excused again
+        self.assertEqual(self.v.document()['state'], 'Störung')
+
+    def test_ha_away_at_the_app_start_keeps_the_grace(self):
+        self.advance(200)
+        self.v.reconnected()
+        self.v.renew_grace(); self.v.delivered()
+        self.assertEqual(self.v.document()['state'], 'Unbekannt')
+        self.advance(LEASE)
+        self.assertEqual(self.v.document()['state'], 'Störung')
+
+    def run_outage(self, refused_opens=0, refused_sends=0, quiet=0, polls=1, known=False):
+        """States HA accepted: opens or sends refused at first, then `quiet` seconds without discovery.
+        `known`: HA already has the checked configuration, so its discovery changes nothing."""
+        parent, stop, sent, tries, sends = self, threading.Event(), [], [0], [0]
+        begun = self.tick
+        class Stop:
+            def is_set(self): return stop.is_set()
+            def wait(self, seconds): parent.advance(seconds)
+        class Sub:
+            def __init__(self, token, topic): self.topic = topic
+            def close(self): pass
+            def open(self):
+                tries[0] += self.topic == DISCOVERY
+                if tries[0] <= refused_opens: raise ConnectionError('fixture')
+            def poll(self, timeout):
+                if self.topic == DISCOVERY:
+                    return [(parent.topic, json.dumps(worker.verdict.config if known else parent.config), True)] if parent.tick - begun >= quiet else []
+                parent.advance(5)
+                if len(sent) >= polls: stop.set()
+                return []
+        class Api:
+            def __init__(self, token, verdict): pass
+            def send(self, topic, document, discovery=False):
+                sends[0] += 1
+                if sends[0] <= refused_sends: raise ConnectionError('fixture')
+                if not discovery: sent.append((parent.tick, document['state']))
+        worker = OperationWatchdog(token_source=lambda: 'synthetic', subscription_factory=Sub, api_factory=Api,
+                                   monotonic=lambda: self.tick, clock=lambda: self.wall)
+        if known: worker.verdict.discovery(self.topic, json.dumps(self.config))
+        with redirect_stdout(io.StringIO()): worker.run(Stop())
+        return sent
+
+    def test_worker_renews_the_grace_only_with_open_subscriptions(self):
+        sent = self.run_outage(refused_opens=40)
+        self.assertGreaterEqual(sent[0][0], 200)
+        self.assertEqual({state for _at, state in sent}, {'Unbekannt'})
+
+    def test_grace_stays_due_until_a_verdict_is_accepted(self):
+        """Review 2026-12-22: subscriptions open, HA's broker still away."""
+        for outage in ({'refused_sends': 40}, {'quiet': 170}):
+            with self.subTest(outage=outage):
+                self.setUp()
+                sent = self.run_outage(polls=60, **outage)
+                first = sent[0][0]
+                self.assertGreaterEqual(first, 170)
+                # One lease from the first accepted verdict, then the dead VM is reported.
+                self.assertEqual({state for at, state in sent if at - first < LEASE}, {'Unbekannt'})
+                self.assertEqual({state for at, state in sent if at - first >= LEASE}, {'Störung'})
+
+    def test_the_grace_needs_no_new_discovery(self):
+        sent = self.run_outage(refused_opens=40, polls=40, known=True)
+        first = sent[0][0]
+        self.assertGreaterEqual(first, 200)
+        self.assertEqual({state for at, state in sent if at - first < LEASE}, {'Unbekannt'})
+        self.assertEqual({state for at, state in sent if at - first >= LEASE}, {'Störung'})
+
+    def test_a_flapping_connection_renews_the_grace_once(self):
+        self.advance(3600)
+        self.report()
+        for _ in range(5):  # reconnects every 30 s, each verdict accepted, the VM is dead
+            self.v.reconnected()
+            self.v.renew_grace(); self.v.delivered()
+            state = self.v.document()['state']
+            self.advance(30)
+        self.assertEqual(state, 'Störung')
+
     def test_a_real_vm_outage_does_not_flap_through_reconnects(self):
+        self.v.renew_grace(); self.v.delivered()  # as the worker does before any report arrives
         self.advance(3600)
         self.report()
         self.advance(LEASE)
@@ -197,6 +291,7 @@ class WatchdogTests(unittest.TestCase):
         for _ in range(3):  # the stale subscription is reopened every 180 s
             self.advance(180)
             self.v.reconnected()
+            self.v.renew_grace(); self.v.delivered()
             self.assertEqual(self.v.document()['state'], 'Störung')
 
     def test_maintenance_release_restart_is_not_a_failure(self):
@@ -356,14 +451,69 @@ class NotifyWatchTests(unittest.TestCase):
 
     def test_the_vm_notify_offline_row_is_not_duplicated(self):
         # Audit 2026-11-18: the VM rule notify.offline reports the same silence
-        # under its own check; the app adds no second row.
+        # under its own check; the app adds no second row. Audit 2026-12-22: nor its
+        # check, for which a card shows a second line.
         self.advance(LEASE)
         row = {'check': 'Benachrichtigung', 'level': 'Hinweis', 'id': NOTIFY_VM_ROW, 'rule': 'notify.offline',
                'text': 'Der Benachrichtigungsdienst (E-Mail und Anruf) meldet sich nicht mehr. Container und Netzwerk prüfen.'}
         self.report(self.v, 'Hinweis', [row])
         document = self.v.document()
         self.assertEqual([r['check'] for r in document['problems']], ['Benachrichtigung'])
-        self.assertEqual(document['checks'][NOTIFY_CHECK], 'Hinweis')
+        self.assertNotIn(NOTIFY_CHECK, document['checks'])
+        self.assertEqual(document['ha_watchdog']['notify']['state'], 'stale')
+
+    def test_the_own_row_can_be_marked_read(self):
+        # A card's read mark is the row's id and `since`; both last for one silence.
+        self.advance(LEASE)
+        self.report(self.v)
+        first = self.v.document()['problems'][0]
+        self.assertEqual(first['id'], NOTIFY_VM_ROW)
+        self.advance(30)
+        vm = {'check': 'Benachrichtigung', 'level': 'Hinweis', 'id': NOTIFY_VM_ROW, 'text': 'x', 'since': '1970-01-01T00:16:43Z'}
+        self.report(self.v, 'Hinweis', [vm])
+        # The VM's row takes over at 300 s: the same notice, so still read.
+        self.assertEqual(self.v.document()['problems'], [{**vm, 'since': first['since']}])
+        self.advance(30)
+        self.report(self.v)
+        self.assertEqual(self.v.document()['problems'], [first])
+
+    def test_one_silence_first_reported_by_the_vm_keeps_its_since(self):
+        vm = {'check': 'Benachrichtigung', 'level': 'Hinweis', 'id': NOTIFY_VM_ROW, 'text': 'x', 'since': '1970-01-01T00:10:00Z'}
+        self.report(self.v, 'Hinweis', [vm])  # the app has just started
+        self.assertEqual(self.v.document()['problems'], [vm])
+        self.advance(LEASE)
+        self.report(self.v, 'Hinweis', [vm])
+        self.assertEqual(self.v.document()['problems'], [vm])
+        self.advance(LEASE)  # the VM falls silent too
+        row = [r for r in self.v.document()['problems'] if r.get('id') == NOTIFY_VM_ROW]
+        self.assertEqual([r['since'] for r in row], [vm['since']])
+        self.assertTrue(self.status(self.v))
+        self.report(self.v, 'Hinweis', [vm])  # not yet withdrawn by the VM
+        self.assertEqual(self.v.document()['problems'], [vm])
+        self.advance(1)
+        self.report(self.v)
+        self.assertEqual(self.v.document()['problems'], [])
+        self.advance(LEASE)
+        self.report(self.v)  # a new silence is a new notice, dated from the last status
+        self.assertEqual(self.v.document()['problems'][0]['since'], '1970-01-01T00:19:40Z')
+
+    def test_ha_away_longer_than_the_lease_is_no_silent_container(self):
+        self.v.renew_grace(); self.v.delivered()
+        self.report(self.v)
+        self.assertTrue(self.status(self.v))
+        self.advance(5)
+        for _ in range(40):
+            self.v.reconnected()
+            self.advance(5)
+        self.v.reconnected()
+        self.v.renew_grace(); self.v.delivered()
+        self.report(self.v)
+        document = self.v.document()
+        self.assertEqual((document['state'], document['problems']), ('Normal', []))
+        self.assertEqual(document['checks'][NOTIFY_CHECK], 'Unbekannt')
+        self.advance(LEASE)
+        self.report(self.v)
+        self.assertEqual(self.v.document()['problems'][0]['id'], NOTIFY_VM_ROW)
 
     def test_stale_after_lease_and_recovery(self):
         self.assertTrue(self.status(self.v))

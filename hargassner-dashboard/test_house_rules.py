@@ -42,6 +42,30 @@ class RoomColdTests(unittest.TestCase):
                 self.assertEqual((row['level'], row['room'], row['target'], row['label']), ('Hinweis', 19.0, 21.0, 'Sensor 1'))
                 self.assertEqual(row['circuit'], 'hc1' if kind == 'radiator' else 'hc2')
 
+    def test_never_raised_against_a_target_it_was_not_judged_against(self):
+        # 2.5 K below the day target of 23, above the setback target of 19: the
+        # 12 h end in the night (underfloor) or in the setback ramp (radiator).
+        for kind, options, phase_end in (('floor', hc2(A), 22 * 60), ('radiator', hc1(A), 21 * 60 + 25)):
+            with self.subTest(kind=kind):
+                name = 'hc2' if kind == 'floor' else 'hc1'
+                h = Harness(options, values={A: 20.5}, local_minute=6 * 60 - 1)
+                h.set_circuit(name, day_target=23.0, setback_target=19.0)
+                raised = None
+                for _ in range(2 * 1440):
+                    minute = (h.local + 1) % 1440
+                    if 6 * 60 <= minute < phase_end:
+                        h.set_circuit(name, phase='day', target=23.0, status=1)
+                    else:
+                        h.set_circuit(name, phase='setback', target=19.0, status=2)
+                    h.step()
+                    if h.has('room_cold'):
+                        raised = h.local
+                        break
+                self.assertIsNotNone(raised)
+                self.assertTrue(6 * 60 <= raised < phase_end, raised)
+                row = h.rows('room_cold')[0]
+                self.assertEqual((row['room'], row['target']), (20.5, 23.0))
+
     def test_normal_and_short_deficits_stay_quiet(self):
         h = Harness(hc1(A), values={A: 19.6})  # D = 1.4 < 1.5
         h.run(1200)
@@ -1334,6 +1358,27 @@ class SensorHealthTests(unittest.TestCase):
         h = Harness(hc1(A), values={A: 'unavailable'})
         h.run(40)
         self.assertEqual(h.codes(), {'sensor_unavailable'})   # one sensor: no aggregate
+
+    def test_a_reported_sensor_row_stays_when_all_fail(self):
+        options = {'heizkreis_1_sensoren': [A, B], 'haus_sensoren': [C]}
+        for value, code in (('missing', 'sensor_missing'), ('unavailable', 'sensor_unavailable')):
+            h = Harness(options, values={A: value, B: 21.0, C: 21.0})
+            h.run(40)
+            self.assertEqual(h.codes(), {code})
+            label = h.rows(code)[0]['label']
+            h.values.update({B: 'unavailable', C: 'unavailable'})
+            seen = set()
+            for _ in range(90):
+                h.step()
+                seen |= h.codes()
+                self.assertEqual([row['label'] for row in h.rows(code)], [label])   # B and C get no row
+            self.assertEqual(seen, {code, 'sensors_all_unavailable'})
+            held = h.rows(code)[0]['held_s']
+            h.values[B] = 21.0
+            h.step()
+            self.assertFalse(h.has('sensors_all_unavailable'))
+            self.assertIn(label, [row['label'] for row in h.rows(code)])
+            self.assertGreater(max(row['held_s'] for row in h.rows(code)), held)
 
     def test_sensor_problems_never_produce_heating_rows(self):
         h = Harness(hc1(A, B), values={A: 'unavailable', B: 'unavailable'})

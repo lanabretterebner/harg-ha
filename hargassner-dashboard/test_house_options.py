@@ -106,6 +106,14 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(r.sanitize_label(None), '')
         self.assertEqual(r.sanitize_label('sensor.wohnzimmer'), '')  # never an entity id
 
+    def test_the_label_is_the_finding_identity_and_keeps_its_cut(self):
+        # The VM builds the finding's id from the label: another cut would end
+        # every open finding of a long name and raise it as new.
+        links, rechts = 'Wohnzimmer Heizkörperthermostat Temperatur links', 'Wohnzimmer Heizkörperthermostat Temperatur rechts'
+        self.assertEqual(r.sanitize_label(links), links[:40])
+        self.assertEqual(r.make_labels(('sensor.a', 'sensor.b'), {'sensor.a': links, 'sensor.b': rechts}),
+                         {'sensor.a': links[:40], 'sensor.b': links[:36].rstrip() + ' (2)'})
+
     def test_numbering_and_uniqueness(self):
         entities = ('sensor.a', 'sensor.b', 'sensor.c', 'sensor.d', 'sensor.e')
         labels = r.make_labels(entities, {'sensor.a': 'Raum', 'sensor.b': 'Raum', 'sensor.c': None,

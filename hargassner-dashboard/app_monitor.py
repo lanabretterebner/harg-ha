@@ -20,8 +20,15 @@ SUPERVISOR_IP = '172.30.32.2'
 HEARTBEAT_PATH = '/api/dashboard/v1/monitor-health'
 NOTIFY_PATH = '/core/api/services/persistent_notification/create'
 DISMISS_PATH = '/core/api/services/persistent_notification/dismiss'
+# Read only: the oldest `last_changed` of all states. Home Assistant keeps states, like
+# notifications, in memory, so after its restart even the oldest one is new.
+TEMPLATE_PATH = '/core/api/template'
+OLDEST_STATE = "{{ states | map(attribute='last_changed') | min | as_timestamp }}"
 REQUEST_TIMEOUT = 5
 MAX_RESPONSE = 65536
+# Failed polls in a row before the VM counts as unreachable; a silent VM is
+# caught by the report lease of operation_watchdog.py as well.
+CONFIRM_FAILURES = 3
 ZONE_PATTERN = re.compile(r'[A-Za-z][A-Za-z0-9_+-]{0,30}(?:/[A-Za-z0-9_+-]{1,30}){0,2}')
 
 
@@ -101,7 +108,7 @@ def request_worker(request):
             if response.length not in (None, 0):
                 return {'ok': False}
             return {'ok': True, 'document': health.decode(raw)}
-        if kind in ('notification', 'dismissal'):
+        if kind in ('notification', 'dismissal', 'core_oldest'):
             token = request['token']
             if (not isinstance(token, str) or not 1 <= len(token) <= 8192
                     or any(ord(char) < 33 or ord(char) > 126 for char in token)):
@@ -113,6 +120,8 @@ def request_worker(request):
                     raise ValueError('request_invalid')
                 path, payload = DISMISS_PATH, {'notification_id': 'harg_health_' + component}
                 identity = None
+            elif kind == 'core_oldest':
+                path, payload, identity = TEMPLATE_PATH, {'template': OLDEST_STATE}, None
             else:
                 health.validate_state({**health.initial_state(), 'queue': [event]})
                 condition = request.get('condition')
@@ -130,12 +139,14 @@ def request_worker(request):
                 path = NOTIFY_PATH if action == 'create' else DISMISS_PATH
                 identity = event['event_id']
             body = json.dumps(payload, allow_nan=False).encode()
-            # Only these two local notification services are allowed.
+            # Only the two local notification services and the fixed template are allowed.
             connection = http.client.HTTPConnection(SUPERVISOR_IP, 80, timeout=REQUEST_TIMEOUT - 1)
             connection.request('POST', path, body=body, headers={
                 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
                 **({'Idempotency-Key': identity} if identity else {}), 'Connection': 'close'})
             response = connection.getresponse()
+            if kind == 'core_oldest' and response.status == 200:
+                return {'ok': True, 'oldest': float(response.read(64))}
             return {'ok': 200 <= response.status < 300}
         return {'ok': False}
     except Exception:
@@ -177,6 +188,8 @@ class Monitor:
         self.directory = private_directory(state_directory)
         self.state_path = self.directory / 'alert-state.json'
         self.last_error = None
+        self.failures = 0
+        self.core_seen = None  # wall time until which HA has lost no notification
         self._status_lock = threading.Lock()
         self._operation_heartbeat = None
         self._status = {'schema_version': 1, 'enabled': True, 'running': False,
@@ -216,8 +229,24 @@ class Monitor:
         except (health.Refusal, KeyError, TypeError):
             return None, True
 
+    def restore_alerts(self, rows, saved, proposed, now):
+        """Queue the open alerts once more after a restart of Home Assistant, which forgets them.
+        Returns the state and the new `core_seen`, valid once that state is saved."""
+        if self.core_seen is None:
+            self.core_seen = saved['last_evaluated_at']
+        kept = {kind: row for kind, row in rows.items() if row['status'] in ('healthy', 'maintenance')}
+        if len(kept) < len(rows):
+            try:
+                oldest = self.network({'kind': 'core_oldest', 'token': self.token}).get('oldest')
+            except health.Refusal:
+                return proposed, self.core_seen  # away: asked again at the next poll
+            if health.number(oldest) and self.core_seen is not None and self.core_seen < oldest <= now:
+                proposed = health.transition(rows, {**proposed, 'conditions': kept}, now)
+        return proposed, now
+
     def poll_once(self, stop=None):
         document, failed = self.heartbeat()
+        self.failures = self.failures + 1 if failed else 0
         now, tick = self.clock(), self.monotonic()
         self.update_status(last_check_at=now if health.number(now) and now >= 0 else None)
         with health.state_lock(self.state_path):
@@ -229,18 +258,25 @@ class Monitor:
                 saved = health.initial_state()
             rows = health.evaluate(document, now=now, endpoint_failed=failed, saved=saved)
             stepped = health.stepped_back(self.reading, (now, tick))
+            known = health.validate_state(saved)['conditions']
+            if failed and not stepped and self.failures < CONFIRM_FAILURES and set(known) == set(health.KINDS):
+                # Not confirmed yet: keep the last conditions.
+                rows = {kind: dict(known[kind]) for kind in health.KINDS}
             rows = health.effective_conditions(rows, saved, now, stepped)
             with self._status_lock:
                 self._operation_heartbeat = (tick, dict(rows['heartbeat']))
-            deferred = False
+            deferred, core_seen = False, self.core_seen
             try:
                 proposed = health.transition(rows, saved, now, stepped)
+                if not (stop is not None and stop.is_set()):
+                    proposed, core_seen = self.restore_alerts(rows, saved, proposed, now)
             except health.Refusal as error:
                 if str(error) != 'state_capacity':
                     raise
                 proposed, deferred = saved, True
             health.atomic_json(self.state_path, proposed)
             if not deferred:
+                self.core_seen = core_seen
                 # Advance only with a recorded evaluation, so a step seen while
                 # nothing could be recorded is still measured on the next poll.
                 self.reading = (now, tick)

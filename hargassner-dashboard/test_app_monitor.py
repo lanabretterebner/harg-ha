@@ -14,6 +14,7 @@ from unittest.mock import patch
 import app_monitor as m
 import health_alerts as h
 import run_app
+from operation_watchdog import Verdict
 from test_health_alerts import STATE_1_5_3
 
 NOW = 2_000_000_000.0
@@ -44,7 +45,7 @@ class MonitorTests(unittest.TestCase):
         self.options = self.root / 'options.json'
         self.config = {'upstream_url': 'https://dashboard.example:8443', 'ingress_token': INGRESS,
                        'upstream_connect_host': '192.0.2.57', 'monitor_enabled': True, 'monitor_token': HEALTH}
-        self.settings = self.load(); self.documents = report(); self.fail_get = False; self.fail_post = False; self.calls = []; self.now = NOW; self.tick = 500.0
+        self.settings = self.load(); self.documents = report(); self.fail_get = False; self.fail_post = False; self.calls = []; self.ha_started = NOW - 86400; self.now = NOW; self.tick = 500.0
         self.monitor = self.start()
     def start(self):
         return m.Monitor(self.settings, SUPERVISOR, self.root / 'state', network=self.network, clock=lambda: self.now, monotonic=lambda: self.tick)
@@ -61,6 +62,7 @@ class MonitorTests(unittest.TestCase):
             if self.fail_get: raise h.Refusal('delivery_failed')
             return {'ok': True, 'document': self.documents}
         if self.fail_post: raise h.Refusal('delivery_failed')
+        if request['kind'] == 'core_oldest': return {'ok': True, 'oldest': self.ha_started}
         return {'ok': True}
     def state(self): return h.read_json(self.monitor.state_path, private=True)
     def posts(self): return [r for r in self.calls if r['kind'] == 'notification']
@@ -188,9 +190,10 @@ class MonitorTests(unittest.TestCase):
         # Review 2026-11-23: every outdated event used up one 30 s poll, so a VM
         # that timed out every other poll left the notification up to 64 polls
         # behind. Now each component's newest state is delivered within 3 polls.
+        # An outage counts from its third failed poll, so each lasts three here.
         self.monitor.poll_once()
-        for flip in range(20):
-            self.fail_get = flip % 2 == 0; self.advance(30); self.monitor.poll_once()
+        for flip in range(40):
+            self.fail_get = flip % 4 != 3; self.advance(30); self.monitor.poll_once()
             self.assertLessEqual(len(self.state()['queue']), 6, flip)
         self.fail_get = False
         for _ in range(3): self.advance(30); self.monitor.poll_once()
@@ -199,6 +202,79 @@ class MonitorTests(unittest.TestCase):
         for request in self.posts():
             last[request['event']['component']] = request['event']['status']
         self.assertEqual(last.get('heartbeat'), 'healthy')
+    def verdict(self):
+        v = Verdict(lambda: self.tick, lambda: self.now)
+        v.source_topic = 'hargassner/fixture/ha/operation'
+        return v
+    def vm_report(self, v):
+        self.assertTrue(v.ingest(v.source_topic, json.dumps(dict(state='Normal', summary='', problems=[], checks={},
+                                                                 published_at=self.now))))
+    def test_fewer_than_three_failed_polls_neither_notify_nor_show_an_outage(self):
+        # Audit 2026-12-22: one failed poll showed "VM nicht erreichbar" for 30 s.
+        v = self.verdict(); self.monitor.poll_once()
+        for fail in (True, False, True, True, False, True, True, False):
+            self.advance(30); self.fail_get = fail; self.monitor.poll_once(); self.vm_report(v)
+            self.assertEqual(v.document(self.monitor.operation_heartbeat())['state'], 'Normal')
+        self.assertEqual(self.posts(), []); self.assertEqual(self.state()['queue'], [])
+    def test_third_failed_poll_in_a_row_is_an_outage_despite_a_fresh_report(self):
+        v = self.verdict(); self.monitor.poll_once(); self.fail_get = True
+        for expected in ('Normal', 'Normal', 'Störung'):
+            self.advance(30); self.monitor.poll_once(); self.vm_report(v)
+            self.assertEqual(v.document(self.monitor.operation_heartbeat())['state'], expected)
+        self.assertEqual([(r['event']['component'], r['event']['reason']) for r in self.posts()],
+                         [('heartbeat', 'endpoint_unavailable')])
+        self.advance(30); self.fail_get = False; self.monitor.poll_once()  # one good poll ends it
+        self.assertEqual(self.monitor.operation_heartbeat()['status'], 'healthy')
+    def test_dead_vm_is_caught_by_the_report_lease_before_the_third_poll(self):
+        self.settings = self.load(monitor_poll_interval=60); self.monitor = self.start()
+        v = self.verdict(); self.monitor.poll_once(); self.vm_report(v); self.fail_get = True
+        self.advance(60, 60); self.monitor.poll_once(); self.advance(30)
+        self.assertEqual(self.monitor.operation_heartbeat()['status'], 'healthy')
+        self.assertEqual(v.document(self.monitor.operation_heartbeat())['state'], 'Störung')
+    def test_known_outage_stays_through_an_app_restart(self):
+        self.fail_get = True; self.monitor.poll_once(); self.monitor = self.start()
+        self.advance(30); self.monitor.poll_once()
+        self.assertEqual(self.monitor.operation_heartbeat()['reason'], 'endpoint_unavailable')
+    def poll_fault(self, count=1):
+        for _ in range(count):
+            self.advance(30); self.documents = report(self.now, telnet='fault'); self.monitor.poll_once()
+        return [r['event']['component'] for r in self.posts()]
+    def test_open_alert_is_sent_again_once_after_a_home_assistant_restart(self):
+        # Audit 2026-12-22: HA keeps persistent notifications in memory only.
+        self.monitor.poll_once(); self.assertEqual(self.poll_fault(4), ['telnet'])
+        self.fail_post = True; self.poll_fault(3); self.ha_started = self.now + 10; self.fail_post = False
+        self.assertEqual(self.poll_fault(5), ['telnet'] * 2)
+        self.assertEqual(self.state()['queue'], [])
+    def test_connection_drop_or_app_restart_never_revives_a_dismissed_alert(self):
+        self.monitor.poll_once(); self.poll_fault(2)
+        self.fail_post = True; self.poll_fault(3); self.fail_post = False; self.poll_fault(3)
+        self.monitor = self.start(); self.assertEqual(self.poll_fault(3), ['telnet'])
+    def test_open_alert_is_sent_again_after_a_restart_of_the_whole_host(self):
+        self.monitor.poll_once(); self.poll_fault(2)
+        self.now += 300; self.ha_started = self.now; self.monitor = self.start()
+        self.assertEqual(self.poll_fault(3), ['telnet'] * 2)
+    def test_host_restart_is_noticed_when_home_assistant_answers_late(self):
+        self.monitor.poll_once(); self.poll_fault(2)
+        self.now += 300; self.ha_started = self.now; self.monitor = self.start()
+        self.fail_post = True; self.poll_fault(2); self.fail_post = False
+        self.assertEqual(self.poll_fault(3), ['telnet'] * 2)
+    def test_failed_save_does_not_lose_the_second_sending(self):
+        self.monitor.poll_once(); self.poll_fault(2); self.ha_started = self.now + 10
+        with patch.object(h, 'atomic_json', side_effect=OSError), self.assertRaises(OSError): self.poll_fault()
+        self.assertEqual(self.poll_fault(3), ['telnet'] * 2)
+    def test_alert_raised_after_an_earlier_home_assistant_restart_is_sent_once(self):
+        self.monitor.poll_once(); self.poll_fault(2); self.advance(30); self.monitor.poll_once()
+        self.ha_started = self.now + 10; self.advance(30); self.monitor.poll_once()
+        self.assertEqual(self.poll_fault(3), ['telnet'] * 2 + ['telnet'])
+    def test_request_worker_reads_only_the_oldest_state(self):
+        class Response:
+            status = 200
+            def read(self, limit): return b'1999999000.5'
+        with patch.object(m.http.client, 'HTTPConnection') as connection:
+            connection.return_value.getresponse.return_value = Response()
+            self.assertEqual(m.request_worker({'kind': 'core_oldest', 'token': SUPERVISOR}), {'ok': True, 'oldest': 1999999000.5})
+            method, path = connection.return_value.request.call_args.args
+        self.assertEqual((method, path), ('POST', '/core/api/template'))
     def test_fresh_heartbeat_does_not_renew_stale_checker_runs(self):
         self.documents['checks']['certificate']['checked_at'] = NOW - 90001
         self.documents['checks']['telnet']['checked_at'] = NOW - 46

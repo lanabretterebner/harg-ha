@@ -30,3 +30,9 @@ both files are byte-identical in `20261028.8`). Copyright Home Assistant
 contributors. Source paths, URLs and full-file SHA-256 digests are in that JSON.
 `test-native-202611.mjs` removes TypeScript annotations mechanically and changes
 no logic.
+
+`button-card-7.1.1.js` is the unmodified release file of custom-cards/button-card
+v7.1.1 (https://github.com/custom-cards/button-card/releases/tag/v7.1.1, SHA-256
+`c0a6266473621edb052170eb4a8793f634c568115e7ec0f9e928a64d3f290521`), MIT License,
+see `button-card-LICENSE.txt`. The bundle contains Lit parts under BSD-3-Clause;
+their notices are kept in the file. Only `test-monitor-card.mjs` loads it.

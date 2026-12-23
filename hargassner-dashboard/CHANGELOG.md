@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.6.18
+
+Fewer false and doubled notices. The saved room state continues (rule constants
+and fingerprints unchanged), also after a rollback to 1.6.17. No VM update is
+needed.
+
+- **A short connection failure to the VM no longer raises a Störung.** The VM
+  counts as unreachable after three failed checks in a row; one or two show and
+  notify nothing. A VM that stops reporting is still a Störung after 90 seconds.
+- **No false Störung after a long restart of Home Assistant.** The 90 seconds
+  the app waits for the VM's first report now start when Home Assistant accepts
+  its status again, however long Home Assistant or its MQTT broker was away.
+- **A silent Benachrichtigungsdienst is one notice, not two.** When the VM
+  already reports it, the app adds nothing. The notice keeps its start time, so
+  once marked "Gelesen" it stays read until the service is back or the app
+  restarts.
+- **Raum zu kalt names the target the room was judged against.** For underfloor
+  heating the notice now starts only in a day phase (or in manual Absenken);
+  before, it could start at night and name the setback target.
+- **Open notices come back after a restart of Home Assistant.** Home Assistant
+  forgets its notifications when it restarts; the app now shows those still open
+  again.
+- **Sensor notices stay when all room sensors fail at once.** Before, the
+  notices of single sensors ended although nothing was repaired.
+
 ## 1.6.17
 
 Three owner decisions (2026-11-25) and the review-ha-6 fixes. The saved room

@@ -338,7 +338,11 @@ Delivery is ONLY local `POST` to the Supervisor proxy at `172.30.32.2`, using
 Supervisor token. This explicit fixed private-transport policy applies only to
 the internal Supervisor proxy; the VM path is always verified HTTPS. The app
 cannot select arbitrary HA services or remote notification URLs. A 2xx response
-accepts the queued delivery; response bodies are not read. Notification text contains the problem and a suggested check, never internal
+accepts the queued delivery; response bodies are not read. Home Assistant
+forgets these notifications when it restarts, so the app then sends open ones
+once more; one dismissed while Home Assistant keeps running stays dismissed. It
+recognises a restart by reading, only while an alert is open, the age of the
+oldest state through `/core/api/template`. Notification text contains the problem and a suggested check, never internal
 status codes, event hashes, credentials, hostnames, controller identifiers, raw
 measurements or upstream exceptions. Event IDs remain transport metadata.
 After startup the app also clears legacy healthy banners when current checks
@@ -746,7 +750,8 @@ degrees below their allowed temperature.
 cold spell, 12 hours without getting back within 1 degree of the day target.
 A room someone turned down for an afternoon, or that was cold until a slow
 underfloor heating caught up, is back by evening and is forgotten. A room whose
-radiator stays cold is reported the same evening or the next morning, and the
+radiator stays cold is reported the same evening or the next morning (underfloor only
+in a day phase, so the notice names the day target), and the
 notice stays through the night setback (or a night the heating limit switches
 the circuit off) until the room is warm again, or 26 hours after the last cold
 spell, for example when the heating stays off for the summer. Home Assistant
@@ -883,7 +888,7 @@ synthetic tests:
 | Radiator stays cold: **Raum wird nicht wärmer** | 55 h (third morning) | 55 h |
 | Failed pump, radiators: **Heizkreis zu kalt** (fault) | about 11 h | about 19 h |
 | Failed pump, radiators: **Heizkreis wird nicht wärmer** (fault) | 31 h (next morning) | 31 h |
-| Underfloor room without heat: **Raum zu kalt** | about 26 h | about 55 h |
+| Underfloor room without heat: **Raum zu kalt** | about 30 h | about 55 h |
 | Underfloor room without heat: **Raum wird nicht wärmer** | about 60 h | about 69 h |
 | Failed pump, underfloor: **Heizkreis zu kalt** (fault) | about 20 h | about 22 h |
 | Failed pump, underfloor: **Heizkreis wird nicht wärmer** (fault) | 36-60 h | about 45 h |
@@ -988,7 +993,7 @@ while sensors are selected, the VM keeps the checks **Räume** and
 
 The app maintains the existing MQTT entity identity and device. It subscribes through HA Core to the default `homeassistant` operation discovery topic and the VM operation reports, and redirects only this entity to its own checked state topic. No controller or settings command is possible. The VM report topic remains untouched. The app needs Home Assistant MQTT to be running; no broker credentials are stored in the app.
 
-A live report is required for Normal. Retained reports cannot start or renew that state. Without a live report for 90 seconds the state is Störung, with a message that the VM/monitoring is unreachable and the actual heating state is unknown. When the optional VM-health monitor is enabled, a failed or stale heartbeat also overrides a recent VM report. Its healthy heartbeat alone cannot clear a missing report. Recovery requires a new live report. The app publishes its checked state without retention every 15 seconds; if the app or HA connection fails, HA marks the entity unavailable after 90 seconds. No old Normal can be replayed from this topic. After the app starts, and after a reconnect to Home Assistant (Core restart, integration reload) while the VM was reporting until then, the app waits the same 90 seconds (Unbekannt) before a missing report counts; a VM that was already silent stays Störung. When the last VM report said maintenance (a VM release restarts its services), a silence of up to 15 minutes is shown as Unbekannt ("Die VM wird gerade gewartet und sendet nach dem Neustart wieder Betriebsdaten."), never beyond the 2-hour cap on maintenance that the VM counts: once the report says the maintenance has lasted 2 hours (`maintenance_capped`), a silent VM is a Störung after the 90 seconds, and a maintenance that began 1 h 55 min ago is excused for its last 5 minutes only. Freshness is measured on the app's own clock from the arrival of a report; the VM's timestamp only has to lie within 5 minutes of this host's clock and must not repeat a recent report, so clock differences or a VM clock that steps back no longer matter. A heartbeat that is still unknown in the first 90 seconds is no failure.
+A live report is required for Normal. Retained reports cannot start or renew that state. Without a live report for 90 seconds the state is Störung, with a message that the VM/monitoring is unreachable and the actual heating state is unknown. When the optional VM-health monitor is enabled, three failed polls in a row or a stale heartbeat also override a recent VM report; fewer failed polls show and notify nothing. Its healthy heartbeat alone cannot clear a missing report. Recovery requires a new live report. The app publishes its checked state without retention every 15 seconds; if the app or HA connection fails, HA marks the entity unavailable after 90 seconds. No old Normal can be replayed from this topic. After the app starts, and after a reconnect to Home Assistant (Core restart, integration reload) while the VM was reporting until then, the app waits the same 90 seconds (Unbekannt), counted from the first verdict Home Assistant accepts however long it or its broker was away, before a missing report counts; a VM that was already silent stays Störung. When the last VM report said maintenance (a VM release restarts its services), a silence of up to 15 minutes is shown as Unbekannt ("Die VM wird gerade gewartet und sendet nach dem Neustart wieder Betriebsdaten."), never beyond the 2-hour cap on maintenance that the VM counts: once the report says the maintenance has lasted 2 hours (`maintenance_capped`), a silent VM is a Störung after the 90 seconds, and a maintenance that began 1 h 55 min ago is excused for its last 5 minutes only. Freshness is measured on the app's own clock from the arrival of a report; the VM's timestamp only has to lie within 5 minutes of this host's clock and must not repeat a recent report, so clock differences or a VM clock that steps back no longer matter. A heartbeat that is still unknown in the first 90 seconds is no failure.
 
 After VM/app restart, room evaluation waits for fresh context and an accepted current app report. Room selections remain in app options; the room checks continue from their saved state ("Room checks after an app restart"), on a first start or without a usable saved state they start fresh. Missing acknowledgement is not proof that the rooms are healthy.
 
@@ -1001,11 +1006,14 @@ check **Benachrichtigungsdienst** to its checked verdict:
 
 - **Normal** while a live, non-retained status of the same gateway is younger
   than 90 seconds;
-- **Unbekannt** in the first 90 seconds after the app starts without a status;
+- **Unbekannt** without a status in the first 90 seconds after the app starts
+  or Home Assistant is back;
 - **Hinweis** otherwise, with one row "Der Benachrichtigungsdienst meldet sich
   nicht." A Normal verdict becomes Hinweis; Hinweis, Unbekannt and Störung stay
-  as they are. When the VM already reports a row of that check, the app adds no
-  second one.
+  as they are. When the VM already reports the silence (check `Benachrichtigung`), the app
+  adds neither row nor check. One silence keeps one id and start time in the
+  checked verdict, whoever reports it, so a notice marked read stays read
+  until the app restarts.
 
 Only freshness is judged: the signed envelope `{"notify_status": ...,
 "authorization": ...}` of contract version 2 with `schema` 1 and

@@ -1,0 +1,206 @@
+type: custom:button-card
+entity: sensor.betriebsueberwachung
+name: Betriebszustand Heizung
+show_icon: true
+show_state: true
+show_label: true
+tap_action:
+  action: navigate
+  navigation_path: /8125efad_hargassner_dashboard/ereignisse
+hold_action:
+  action: more-info
+variables:
+  palette:
+    Normal: {rgb: "67, 160, 71", icon: "mdi:shield-check"}
+    Hinweis: {rgb: "255, 166, 0", icon: "mdi:shield-alert-outline"}
+    Störung: {rgb: "219, 68, 55", icon: "mdi:alert-octagon"}
+    Unbekannt: {rgb: "158, 158, 158", icon: "mdi:shield-off-outline"}
+    offline: {rgb: "158, 158, 158", icon: "mdi:lan-disconnect"}
+  view: |
+    [[[
+      const state = entity?.state;
+      const online = ['Normal','Hinweis','Störung','Unbekannt'].includes(state);
+      const a = online ? entity.attributes || {} : {};
+      const rows = (Array.isArray(a.Meldungen) ? a.Meldungen : []).filter(r =>
+        r && ['Störung','Hinweis','Unbekannt'].includes(r.level) &&
+        (r.level !== 'Unbekannt' || state === 'Unbekannt') &&
+        !(a.Raumüberwachung?.Modus === 'beobachten' && ['Räume','Raumsensoren'].includes(r.check)));
+      const checks = Object.entries(a.Prüfungen || {});
+      for (const [check, level] of checks) {
+        if (a.Raumüberwachung?.Modus === 'beobachten' && ['Räume','Raumsensoren'].includes(check)) continue;
+        if (level === 'Störung' &&
+            !rows.some(r => r.check === check && r.level === level))
+          rows.push({check, level, text: a.Gründe?.[check] || level});
+      }
+      const storage = 'harg.read.' + hass.user.id + '.' + entity?.entity_id;
+      const identity = r => r.level === 'Hinweis' && !r.test && r.since
+        ? JSON.stringify([r.id || 'check.' + r.check, r.since]) : null;
+      const load = () => {
+        try {
+          const saved = JSON.parse(localStorage.getItem(storage));
+          return Array.isArray(saved) ? saved : [];
+        } catch { return []; }
+      };
+      const marks = new Set(load());
+      const read = rows.filter(r => identity(r) && marks.has(identity(r)));
+      const open = rows.filter(r => !read.includes(r));
+      const quiet = state === 'Hinweis' && !open.length && read.length > 0;
+      const key = !online ? 'offline' : open.some(r => r.level === 'Störung') ? 'Störung' : quiet ? 'Normal' : state;
+      // The HA watchdog repeats one message in both summary and problems.
+      const only = open.length === 1 ? open[0] : null;
+      const watchdog = only && !only.test && only.level === key &&
+        (only.code === 'vm_monitor_unavailable' || (!only.check && only.text === a.Zusammenfassung));
+      let brief = '';
+      if (watchdog && key === 'Unbekannt') {
+        if (only.text?.startsWith('Die VM wird gerade gewartet')) brief = 'Wartung der VM';
+        if (only.text?.startsWith('Die App wartet auf aktuelle Betriebsdaten')) brief = 'Warte auf Betriebsdaten';
+      }
+      if (watchdog && key === 'Störung' && only.text?.startsWith('Die VM ist nicht erreichbar'))
+        brief = 'Keine aktuellen Daten von der VM';
+      return {key, open: brief ? [] : open, read, quiet, storage, load, identity, brief};
+    ]]]
+  key: '[[[ return variables.view.key; ]]]'
+  red: '[[[ return variables.key === "Störung"; ]]]'
+icon: '[[[ return variables.palette[variables.key].icon; ]]]'
+state_display: |
+  [[[
+    if (variables.key === 'offline') return 'Keine Daten';
+    return variables.key;
+  ]]]
+label: |
+  [[[
+    const {key, open, quiet, brief} = variables.view;
+    if (brief) return brief;
+    if (open.length || key === 'offline') return '';
+    if (quiet) return entity.attributes?.Wartung ? '' : 'Keine neuen Meldungen';
+    if (key === 'Normal') return entity.attributes?.Wartung ? '' : 'Alles in Ordnung';
+    return html`<span>${entity.attributes?.Zusammenfassung || 'Details im Dashboard'}</span>`;
+  ]]]
+custom_fields:
+  badge: |
+    [[[
+      if (variables.view.brief) return '';
+      const chips = [];
+      if (variables.view.open.length > 1) for (const level of ['Störung','Hinweis','Unbekannt']) {
+        const n = variables.view.open.filter(r => r.level === level).length;
+        if (n) chips.push(html`<span style="background:${variables.red ? 'rgba(255,255,255,.22)' : 'rgb('+variables.palette[level].rgb+')'};color:${variables.red || level === 'Störung' ? '#fff' : '#000'}">${n} ${level}</span>`);
+      }
+      if (entity?.attributes?.Wartung) chips.push(html`<span style="background:#03a9f4;color:white">Wartung</span>`);
+      return chips.length ? html`<div class="chips">${chips}</div>` : '';
+    ]]]
+  meldungen: |
+    [[[
+      const {open, storage, load, identity} = variables.view;
+      if (!open.length) return '';
+      const mark = (event, row) => {
+        event.stopPropagation();
+        // Read again: another tab may have added marks. Keep the newest 200.
+        const keys = new Set(load()).add(identity(row));
+        try {
+          localStorage.setItem(storage, JSON.stringify([...keys].slice(-200)));
+          // A plain update is skipped when the HA entity is unchanged.
+          this.requestUpdate('preview', !this.preview);
+        } catch { helpers.toastMessage('Lesestatus konnte nicht gespeichert werden.'); }
+      };
+      const stop = e => e.stopPropagation();
+      const rank = {Störung: 0, Unbekannt: 1, Hinweis: 2};
+      const item = r => {
+        let text = r.text || entity.attributes.Gründe?.[r.check] || r.level;
+        if (r.level === 'Hinweis' && !r.test) {
+          if (r.rule === 'vm.unclean_boot') {
+            text = text.includes('Kernel-Absturz') ? 'Neustart nach Kernel-Absturz'
+              : text.includes('Watchdog') ? 'Neustart durch Watchdog' : 'Ungeplanter Neustart';
+          }
+          if (r.rule === 'vm.io') text = 'Hohe Wartezeit beim Festplattenzugriff';
+        }
+        const since = new Date(r.since);
+        const age = !r.since || isNaN(since) ? '' : 'seit ' + since.toLocaleString('de-DE',
+          {day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit'});
+        return html`<div class="issue" style="border-color:rgb(${variables.palette[r.level].rgb})">
+          <strong>${r.check}</strong><small>${age}</small>
+          <div>${text}</div>
+          ${identity(r) ? html`<button @pointerdown=${stop} @touchstart=${stop} @touchend=${stop} @mousedown=${stop} @keydown=${stop} @click=${e => mark(e, r)}>
+            Gelesen</button>` : ''}
+        </div>`;
+      };
+      return html`<div class="rows">
+        ${[...open].sort((a,b) => rank[a.level] - rank[b.level]).map(item)}
+      </div>`;
+    ]]]
+styles:
+  card:
+    - padding: 14px 16px
+    - border-radius: 12px
+    - color: '[[[ return variables.red ? "#fff" : "var(--primary-text-color)"; ]]]'
+    - background: |
+        [[[
+          const rgb = variables.palette[variables.key].rgb;
+          return variables.red ? `rgb(${rgb})` : `linear-gradient(135deg, rgba(${rgb},0.24), rgba(${rgb},0.06))`;
+        ]]]
+    - border: '[[[ return variables.red ? "none" : `1px solid rgba(${variables.palette[variables.key].rgb},0.55)`; ]]]'
+    - animation: '[[[ return variables.key === "Störung" ? "harg-alarm 1.2s ease-in-out infinite" : "none"; ]]]'
+  grid:
+    - grid-template-areas: '"i n badge" "i s badge" "i l badge" "meldungen meldungen meldungen"'
+    - grid-template-columns: 60px minmax(0, 1fr) auto
+    - grid-template-rows: repeat(4, min-content)
+    - column-gap: 12px
+    - row-gap: 2px
+    - align-items: center
+  img_cell:
+    - align-self: center
+    - width: 52px
+    - height: 52px
+    - border-radius: 50%
+    - background: '[[[ return variables.red ? "rgba(255,255,255,0.2)" : `rgba(${variables.palette[variables.key].rgb},0.18)`; ]]]'
+  icon:
+    - width: 30px
+    - height: 30px
+    - color: '[[[ return variables.red ? "#fff" : `rgb(${variables.palette[variables.key].rgb})`; ]]]'
+  name:
+    - justify-self: start
+    - font-size: 12px
+    - line-height: 16px
+    - text-transform: uppercase
+    - letter-spacing: 0.07em
+    - opacity: 0.75
+  state:
+    - justify-self: start
+    - font-size: 23px
+    - font-weight: 700
+    - line-height: 1.15
+  label:
+    - justify-self: start
+    - text-align: left
+    - white-space: normal
+    - font-size: 15px
+    - line-height: 18px
+    - opacity: 0.85
+  custom_fields:
+    badge:
+      - align-self: center
+    meldungen:
+      - justify-self: stretch
+      - margin-top: 10px
+      - font-size: 14px
+      - pointer-events: auto
+extra_styles: |
+  ha-card { container-type: inline-size; }
+  #name, #state, #label, #meldungen { white-space: normal; text-align: left; overflow-wrap: anywhere; min-width: 0; }
+  .chips { display: flex; flex-direction: column; align-items: end; gap: 4px; }
+  .chips span { border-radius: 10px; padding: 2px 9px; font-size: .75em; font-weight: 700; }
+  .rows { display: grid; gap: 6px; }
+  .issue { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; align-items: center;
+    border-left: 4px solid; padding: 6px 8px; border-radius: 6px; background: rgba(127,127,127,.15); }
+  .issue small { opacity: .8; max-width: 7em; text-align: right; }
+  button { cursor: pointer; color: inherit; }
+  button { border: 1px solid currentColor; padding: 8px; background: transparent; border-radius: 8px; }
+  @container (max-width: 355px) {
+    #container { grid-template-columns: 60px minmax(0,1fr) !important;
+      grid-template-areas: "i n" "i s" "i l" "badge badge" "meldungen meldungen" !important; }
+    .chips { flex-direction: row; flex-wrap: wrap; margin-top: 6px; }
+  }
+  @keyframes harg-alarm {
+    0%, 100% { background-color: rgb(219,68,55); box-shadow: 0 0 0 0 rgba(219,68,55,.75); }
+    50% { background-color: rgb(140,24,18); box-shadow: 0 0 0 10px rgba(219,68,55,0); }
+  }
+  @media (prefers-reduced-motion: reduce) { ha-card { animation: none !important; } }

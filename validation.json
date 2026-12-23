@@ -10,7 +10,7 @@
   "card_height_px": 400,
   "card_layout_transition_cases": 75,
   "card_layout_transition_cases_per_viewport": 15,
-  "component_checkpoint": "frontend-1.4.17-app-1.6.17",
+  "component_checkpoint": "frontend-1.4.17-app-1.6.18",
   "container_build_performed": false,
   "control_behavior_unchanged": true,
   "frontend_bytes_unchanged": true,
@@ -39,9 +39,9 @@
   "real_notification_deliveries": 0,
   "room_page_browser_checks": 70,
   "schema_version": 2,
-  "scope": "App 1.6.17 (published) with frontend 1.4.17 (published, bytes unchanged): owner decisions 2026-11-25 - a Heizkreis zu kalt held after a setback while the controller keeps the circuit off without a phase ends when the Auto program's next day phase begins (house context major 3 'schedule' from the adapter; older adapters: the 24 h bound as before); manual Absenken is judged for Heizkreis zu kalt against the setback target (underfloor rooms for Raum zu kalt too); maintenance past the VM's 2 h cap gets its own Messwerte notification text (additive telnet_maintenance marker of the VM health report). With the review-ha-6 fixes (watchdog grace ends at the cap; Raum zu kalt held across long HA/app outages). No rule constant changed: saved room state continues, also after a rollback to 1.6.16. Base: app 1.6.16 (published). No container build, HA/Supervisor installation, real HA service call or physical acceptance is claimed.",
+  "scope": "App 1.6.18 (published) with frontend 1.4.17 (published, bytes unchanged): the VM counts as unreachable after three failed polls in a row; the 90 s start grace counts from the first verdict Home Assistant accepts; a silent notification service is one row with one id and start time, whoever reports it; Raum zu kalt is raised only while the target is the one the room was judged against. New example card examples/monitor.yaml with its test and the vendored button-card 7.1.1 test file. No rule constant changed: saved room state continues, also after a rollback to 1.6.17. Base: app 1.6.17 (published). No container build, HA/Supervisor installation, real HA service call or physical acceptance is claimed.",
   "source_only": false,
   "supervisor_app_installation_verified": false,
-  "supervisor_app_version": "1.6.17",
+  "supervisor_app_version": "1.6.18",
   "version": "1.4.17"
 }

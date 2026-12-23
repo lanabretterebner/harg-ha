@@ -11,7 +11,7 @@ import json
 import math
 import re
 
-APP_VERSION = '1.6.17'
+APP_VERSION = '1.6.18'
 REPORT_SCHEMA = 'harg-house-report/1'
 CONTEXT_SCHEMA_PREFIX = 'harg-house-context/'
 # Context major 2 has the keys of 1; an adapter sends it only to an app that
@@ -198,7 +198,7 @@ CODES = {
 CODE_ORDER = {code: index for index, code in enumerate(CODES)}
 CONTEXT_BOUND = frozenset(('room_cold', 'circuit_cold', 'no_response', 'circuit_no_response',
                            'room_warm', 'circuit_warm', 'room_hot', 'limit_cold'))
-# The three codes that sensors_all_unavailable replaces.
+# The three codes that sensors_all_unavailable replaces, unless reported before it.
 UNAVAILABLE_CODES = ('sensor_missing', 'sensor_unavailable', 'sensor_stale')
 REASONS = ('config_invalid', 'ha_starting', 'ha_api_unavailable', 'no_context', 'context_version_unsupported')
 WHYS = ('context', 'phase', 'type', 'sensors', 'absent', 'ha')
@@ -1422,7 +1422,12 @@ class HouseEngine:
             dwell = self.cold_dwell.setdefault(entity, Latch())
             dwell.update(fire, hold, now, elapsed, constants['cold_room'],
                          floor_rules['cold_pause'] if day_only else limit)
-            self._room_cold(entity, dwell, base, reached[entity], now, values.get(entity), target)
+            # Raised only while the target is the one the dwell was judged against:
+            # underfloor in a day phase (or settled manual Absenken), radiators
+            # whenever the circuit supplies (their dwell starts afresh per phase).
+            comparable = base is True and (not day_only or source['phase'] == 'day'
+                                           or absenken and not cold_settling)
+            self._room_cold(entity, dwell, comparable, reached[entity], now, values.get(entity), target)
             # limit_cold: judged in the day phase only. During setback no new
             # notice starts and an existing one holds through the night (up to
             # 24 h), so it no longer ends every evening and needs another 6 h
@@ -1624,7 +1629,7 @@ class HouseEngine:
             circuit.failed_starts, circuit.failed_rooms = [], set()
             circuit.circuit_no_response = None
 
-    def _room_cold(self, entity, dwell, base, reached, now, value, target):
+    def _room_cold(self, entity, dwell, comparable, reached, now, value, target):
         """The room_cold finding from its dwell latch (see ROOM_COLD_PERSIST_S)."""
         if dwell.active:
             self.cold_since.setdefault(entity, now)
@@ -1640,7 +1645,7 @@ class HouseEngine:
                 latch.clear()
             else:
                 latch.timer.paused = 0.0
-        elif (dwell.active and entity in self.cold_since and now - self.cold_since[entity] >= ROOM_COLD_PERSIST_S
+        elif (comparable and dwell.active and entity in self.cold_since and now - self.cold_since[entity] >= ROOM_COLD_PERSIST_S
               and value is not None and target is not None):
             latch.timer.reset()
             latch.timer.since = now
@@ -1889,17 +1894,21 @@ class HouseEngine:
             since, onset = self.frost
             rows.append(self._row('frost', held_seconds(now, since), room=onset['room'], count=onset['count']))
         replaced = self.all_unavailable.active
+        # How long the row for all is shown. A sensor row shown longer stays: its
+        # end would be mailed as "behoben" while the sensor is still out.
+        shown = self.all_unavailable.timer.total - ALL_UNAVAILABLE_DWELL_S
         if replaced:
             rows.append(self._row('sensors_all_unavailable', self.all_unavailable.held(now), count=len(self.sensors)))
         for entity, sensor in self.sensors.items():
             label, circuit = self.labels[entity], roles[entity]
-            if not replaced:
-                if sensor.missing.active:
-                    rows.append(self._row('sensor_missing', sensor.missing.held(now), label, circuit))
-                if sensor.unavailable.active:
-                    rows.append(self._row('sensor_unavailable', sensor.unavailable.held(now), label, circuit))
-                if sensor.stale_active and sensor.presence == 'ok':
-                    rows.append(self._row('sensor_stale', held_seconds(now, sensor.last_update), label, circuit))
+            if sensor.missing.active and (not replaced or sensor.missing.timer.total - MISSING_DWELL_S > shown):
+                rows.append(self._row('sensor_missing', sensor.missing.held(now), label, circuit))
+            if sensor.unavailable.active and (
+                    not replaced or sensor.unavailable.timer.total - UNAVAILABLE_DWELL_S > shown):
+                rows.append(self._row('sensor_unavailable', sensor.unavailable.held(now), label, circuit))
+            if sensor.stale_active and sensor.presence == 'ok' and (
+                    not replaced or now - sensor.last_update - SENSOR_STALE_FINDING_S > shown):
+                rows.append(self._row('sensor_stale', held_seconds(now, sensor.last_update), label, circuit))
             if sensor.implausible_latch.active:
                 rows.append(self._row('sensor_implausible', sensor.implausible_latch.held(now), label, circuit))
             if sensor.jumping(now):

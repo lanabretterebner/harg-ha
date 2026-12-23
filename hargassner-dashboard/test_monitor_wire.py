@@ -129,6 +129,7 @@ class WireTests(unittest.TestCase):
                 reply = self.heartbeat()
                 if not reply['ok']: raise h.Refusal('delivery_failed')
                 return reply
+            if request['kind'] == 'core_oldest': return {'ok': True, 'oldest': 0.0}  # HA kept running
             delivered.append(request['event']); return {'ok': True}
         with tempfile.TemporaryDirectory() as temporary:
             monitor = m.Monitor(settings, SUPERVISOR_TOKEN, Path(temporary) / 'state', network=network, clock=lambda: now)

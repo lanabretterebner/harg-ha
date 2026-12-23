@@ -2,7 +2,7 @@
 
 Home Assistant clients for an existing Hargassner local-control backend:
 thermostat frontend 1.4.17 (a dashboard card, the matching native popup and
-device-page grouping), the optional Supervisor app 1.6.17 (the dashboard
+device-page grouping), the optional Supervisor app 1.6.18 (the dashboard
 through HA Ingress, with optional monitoring) and reference examples.
 
 | Component | Installation | Result |
@@ -70,6 +70,13 @@ MQTT/backend services. No live backend identity, configuration or token is inclu
   it); manual Absenken is judged against the setback target; maintenance past
   the VM's 2 h cap gets its own notification text. Saved room state continues.
   Update the Supervisor app; HACS frontend 1.4.17 is unchanged.
+- **App 1.6.18**: a short connection failure to the
+  VM no longer raises a Störung, a longer Home Assistant restart no longer
+  raises a false one, and a silent notification service is one notice instead of
+  two. Raum zu kalt always names the target the room was judged against. Open
+  notices come back after a restart of Home Assistant. Saved room state
+  continues. Update the Supervisor app; HACS frontend 1.4.17 is
+  unchanged.
 
 The Marketplace (or HACS) updates only the browser resource; update the app through Supervisor.
 Existing tags and release assets remain immutable. History:
@@ -230,6 +237,16 @@ Optional features, all off by default:
 The app also judges the Betriebsüberwachung entity itself: without a live VM
 report for 90 seconds it shows Störung. It uses the default `homeassistant`
 MQTT discovery prefix.
+
+## Heating monitor card
+
+Paste [monitor.yaml](examples/monitor.yaml) into a Manual card with
+`custom:button-card` installed (tested with 7.1.1). Check the ingress link
+in the header. Hold for entity details. **Gelesen** hides a notice on this
+browser for the signed-in HA user. A new
+onset or fault appears again. Without a usable entity state the card shows a
+grey **Keine Daten**. This changes neither alert delivery nor
+controller state. The saved dashboard is never replaced by a package update.
 
 ## Native tiles and entity IDs
 
